@@ -1,0 +1,493 @@
+{
+  "name": "demo",
+  "nodes": [
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        224,
+        0
+      ],
+      "id": "87014aa1-cef1-406d-a690-9f933b1f2a5c",
+      "name": "When clicking ‘Execute workflow’"
+    },
+    {
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "{\n  \"lead_name\": \"Rohan Mehta\",\n  \"company\": \"Apex Logistics Pvt Ltd\",\n  \"email\": \"rohan.mehta@apexlogistics.in\",\n  \"phone\": \"+91 98201 44512\",\n  \"message\": \"Hi, we have a 45-person ops team manually entering 300+ vendor invoices every week. Looking for an AI automation partner with a budget around $4,000/month. Call me at +91 98201 44512 or email rohan.mehta@apexlogistics.in.\"\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        448,
+        0
+      ],
+      "id": "9bbe31cf-5361-4a72-803a-30b885e05dfd",
+      "name": "Lead Intake (Webhook/Mock)"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\n\nreturn items.map(item => {\n  const data = item.json;\n  const rawText = data.message || \"\";\n\n  // Regex patterns for common PII\n  const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/g;\n  const phoneRegex = /(\\+?\\d{1,3}[\\s-]?)?(\\(?\\d{3,5}\\)?[\\s-]?)?\\d{3,5}[\\s-]?\\d{4,5}/g;\n  const panOrIdRegex = /\\b[A-Z]{5}[0-9]{4}[A-Z]{1}\\b/g; // Indian PAN format\n\n  let piiDetected = [];\n\n  let redactedMessage = rawText.replace(emailRegex, () => {\n    piiDetected.push(\"EMAIL\");\n    return \"[REDACTED_EMAIL]\";\n  });\n\n  redactedMessage = redactedMessage.replace(phoneRegex, (match) => {\n    // Avoid redacting short numbers like \"45\" or \"300\"\n    if (match.replace(/\\D/g, '').length >= 10) {\n      piiDetected.push(\"PHONE\");\n      return \"[REDACTED_PHONE]\";\n    }\n    return match;\n  });\n\n  redactedMessage = redactedMessage.replace(panOrIdRegex, () => {\n    piiDetected.push(\"GOV_ID\");\n    return \"[REDACTED_ID]\";\n  });\n\n  return {\n    json: {\n      // Safe payload sent to LLMs\n      llm_safe_payload: {\n        company: data.company,\n        sanitized_message: redactedMessage\n      },\n      // Governance audit metadata\n      governance: {\n        pii_redacted: piiDetected.length > 0,\n        redacted_types: [...new Set(piiDetected)],\n        timestamp: new Date().toISOString()\n      },\n      // Kept local, never sent to LLM\n      _secure_delivery: {\n        lead_name: data.lead_name,\n        email: data.email\n      }\n    }\n  };\n});"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        672,
+        0
+      ],
+      "id": "c2b6a8fc-b124-4d50-b4a5-041dccaaaee6",
+      "name": "PII Redaction Guardrail"
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-3.5-flash-lite",
+          "mode": "list",
+          "cachedResultName": "Gemini 3.5 Flash Lite"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "=You are a B2B lead qualification router. Analyze the sanitized lead inquiry below and return ONLY valid JSON with no markdown formatting or extra text.\n\nCompany: {{ $json.llm_safe_payload.company }}\nInquiry: {{ $json.llm_safe_payload.sanitized_message }}\n\nRules:\n- Score \"HIGH\" if there is clear B2B intent, team size > 10, or explicit budget.\n- Score \"MEDIUM\" if legitimate business interest but vague scope/budget.\n- Score \"LOW\" if spam, student inquiry, or non-commercial.\n\nReturn strictly this JSON format:\n{\n  \"priority\": \"HIGH | MEDIUM | LOW\",\n  \"estimated_deal_tier\": \"Enterprise | Mid-Market | SMB | None\",\n  \"reason\": \"One concise sentence explaining the score\"\n}"
+            }
+          ]
+        },
+        "builtInTools": {},
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        864,
+        -16
+      ],
+      "id": "17565706-bf6e-4589-bb3a-fb6a2cfeefa9",
+      "name": "Tier-1 Triage (Flash-Lite)",
+      "credentials": {
+        "googlePalmApi": {
+          "id": "nVBCrs3KYhW57iS8",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst prevData = $('PII Redaction Guardrail').first().json; // Change 'Code' if you renamed your PII node\n\nreturn items.map(item => {\n  // Grab Gemini's text output (handles both Gemini node and Basic LLM Chain formats)\n  let rawText = item.json.content?.parts?.[0]?.text || item.json.text || item.json.output || \"\";\n  \n  // Strip markdown code fences if Gemini added them\n  rawText = rawText.replace(/```json/gi, \"\").replace(/```/g, \"\").trim();\n\n  let parsed;\n  try {\n    parsed = JSON.parse(rawText);\n  } catch (e) {\n    parsed = {\n      priority: \"LOW\",\n      estimated_deal_tier: \"Unknown\",\n      reason: \"Failed to parse JSON; defaulted to LOW for safety.\"\n    };\n  }\n\n  return {\n    json: {\n      ...prevData,\n      triage: {\n        priority: (parsed.priority || \"LOW\").toUpperCase(),\n        estimated_deal_tier: parsed.estimated_deal_tier || \"None\",\n        reason: parsed.reason || \"\",\n        tier1_model: \"gemini-3.5-flash-lite\",\n        tier1_est_cost_usd: 0.0001\n      }\n    }\n  };\n});"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1216,
+        -16
+      ],
+      "id": "ef7c38de-0b0e-4219-91e1-95c1ee7568ec",
+      "name": "JSON Parser & Cost Tagging"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.triage.priority }}",
+                    "rightValue": "HIGH",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "065121e3-2ff0-43a9-85d4-c209454fdd4d"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "High_Value_Frontier"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 4
+                },
+                "conditions": [
+                  {
+                    "id": "b0cad90b-981f-46b9-8b55-2deb65d75b9e",
+                    "leftValue": "={{ $json.triage.priority }}",
+                    "rightValue": "HIGH",
+                    "operator": {
+                      "type": "string",
+                      "operation": "notEquals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Standard_Template"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.5,
+      "position": [
+        1440,
+        -16
+      ],
+      "id": "b918a910-11d9-43d5-ab4b-46055353115c",
+      "name": "AI FinOps Smart Router"
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-3.5-flash",
+          "mode": "list",
+          "cachedResultName": "Gemini 3.5 Flash"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "=You are an enterprise AI solutions consultant. Draft a concise, high-converting 4-sentence email reply to this high-priority prospect. Do not invent any names or contact details—use [LEAD_NAME] as a placeholder.\n\nCompany: {{ $json.llm_safe_payload.company }}\nSanitized Inquiry: {{ $json.llm_safe_payload.sanitized_message }}\nQualification Note: {{ $json.triage.reason }}"
+            }
+          ]
+        },
+        "builtInTools": {},
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        1696,
+        -208
+      ],
+      "id": "7ee6f4e5-03d6-46b9-8365-14181582cda0",
+      "name": "Tier-2 Frontier Draft",
+      "credentials": {
+        "googlePalmApi": {
+          "id": "nVBCrs3KYhW57iS8",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "d757959e-101a-4490-ac9e-07c41a894ca1",
+              "name": "draft_email",
+              "value": "Hi [LEAD_NAME], thank you for reaching out to us. We have received your inquiry and logged it with our team—someone will review your details and follow up with you shortly. Best regards, Enterprise AI Team",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1664,
+        80
+      ],
+      "id": "1102bfa7-c480-473f-b759-2b40cf7360ea",
+      "name": "Zero-Cost Standard Template"
+    },
+    {
+      "parameters": {
+        "operation": "sendAndWait",
+        "sendTo": "karanishere89@gmail.com",
+        "subject": "=[HITL Approval] High-Value Lead: {{ $('AI FinOps Smart Router').first().json.llm_safe_payload.company }}",
+        "message": "=Lead Priority: {{ $('AI FinOps Smart Router').first().json.triage.priority }}\nPII Redacted: {{ $('AI FinOps Smart Router').first().json.governance.pii_redacted }}\n\nDrafted AI Reply:\n{{ $json.content.parts[0].text }}",
+        "approvalOptions": {
+          "values": {
+            "approvalType": "double"
+          }
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        2048,
+        -208
+      ],
+      "id": "f7bed8e9-fcaf-422e-9962-cd534bae98da",
+      "name": "HITL Approval Gate (Gmail)",
+      "webhookId": "a7548761-9b53-4b19-b99c-95cd79bb6639",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "C9XJUau9z7A53X3I",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "create",
+        "base": {
+          "__rl": true,
+          "value": "app1yfN9diTZkn0Iz",
+          "mode": "list",
+          "cachedResultName": "demo one",
+          "cachedResultUrl": "https://airtable.com/app1yfN9diTZkn0Iz"
+        },
+        "table": {
+          "__rl": true,
+          "value": "tblB6dT5nQ77j9uJa",
+          "mode": "list",
+          "cachedResultName": "AI_Audit_Log",
+          "cachedResultUrl": "https://airtable.com/app1yfN9diTZkn0Iz/tblB6dT5nQ77j9uJa"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp": "={{ $('JSON Parser & Cost Tagging').first().json.governance.timestamp }}",
+            "Company": "={{ $('JSON Parser & Cost Tagging').first().json.llm_safe_payload.company }}",
+            "Priority": "={{ $('JSON Parser & Cost Tagging').first().json.triage.priority }}",
+            "PII_Redacted": "={{ $('JSON Parser & Cost Tagging').first().json.governance.pii_redacted ? 'Yes' : 'No' }}",
+            "Model_Used": "={{ $('JSON Parser & Cost Tagging').first().json.triage.priority === 'HIGH' ? 'Tier-1 (Flash-Lite) + Tier-2 (Flash)' : 'Tier-1 (Flash-Lite) Only' }}",
+            "Est_Cost_USD": "={{ $('JSON Parser & Cost Tagging').first().json.triage.priority === 'HIGH' ? 0.0005 : 0.0001 }}",
+            "HITL_Status": "={{ $json.data ? ($json.data.approved ? 'Approved' : 'Declined') : 'Auto-Logged (Standard)' }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Timestamp",
+              "displayName": "Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Company",
+              "displayName": "Company",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Priority",
+              "displayName": "Priority",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "PII_Redacted",
+              "displayName": "PII_Redacted",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Model_Used",
+              "displayName": "Model_Used",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "Est_Cost_USD",
+              "displayName": "Est_Cost_USD",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "HITL_Status",
+              "displayName": "HITL_Status",
+              "required": false,
+              "defaultMatch": false,
+              "canBeUsedToMatch": true,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {
+          "typecast": true
+        }
+      },
+      "type": "n8n-nodes-base.airtable",
+      "typeVersion": 2.2,
+      "position": [
+        2112,
+        48
+      ],
+      "id": "b610e711-804f-4869-8926-834edf35d7d9",
+      "name": "Airtable LLMOps Audit Log",
+      "credentials": {
+        "airtableTokenApi": {
+          "id": "zwhttzIXlYfkqmPN",
+          "name": "Airtable Personal Access Token account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "When clicking ‘Execute workflow’": {
+      "main": [
+        [
+          {
+            "node": "Lead Intake (Webhook/Mock)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lead Intake (Webhook/Mock)": {
+      "main": [
+        [
+          {
+            "node": "PII Redaction Guardrail",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PII Redaction Guardrail": {
+      "main": [
+        [
+          {
+            "node": "Tier-1 Triage (Flash-Lite)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tier-1 Triage (Flash-Lite)": {
+      "main": [
+        [
+          {
+            "node": "JSON Parser & Cost Tagging",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "JSON Parser & Cost Tagging": {
+      "main": [
+        [
+          {
+            "node": "AI FinOps Smart Router",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI FinOps Smart Router": {
+      "main": [
+        [
+          {
+            "node": "Tier-2 Frontier Draft",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Zero-Cost Standard Template",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tier-2 Frontier Draft": {
+      "main": [
+        [
+          {
+            "node": "HITL Approval Gate (Gmail)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Zero-Cost Standard Template": {
+      "main": [
+        [
+          {
+            "node": "Airtable LLMOps Audit Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HITL Approval Gate (Gmail)": {
+      "main": [
+        [
+          {
+            "node": "Airtable LLMOps Audit Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "d3e38af4-59e2-4c78-a433-ef1844b34c31",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "a5ce6ca240f887f7e53d32e0a3eca6a19b68d3674c1306defa911c66ee52b857"
+  },
+  "nodeGroups": [],
+  "id": "trw4K4oHSqxJr5CV",
+  "tags": []
+}
