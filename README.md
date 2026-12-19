@@ -21,7 +21,7 @@ A production-ready, autonomous B2B lead triage and response pipeline built in **
 | **Data Privacy Compliance** | Manual / Error-prone | 100% automated PII masking | **Zero raw PII leaked** |
 
 ## Demo Video
-* [Watch 2-Minute Live Walkthrough](INSERT_YOUR_VIDEO_LINK_HERE)
+* [Watch 2-Minute Live Walkthrough](https://drive.google.com/file/d/132-wn7iBbOXftrS0DpJ1r6yhNPnXBdLL/view?usp=drive_link)
 
 ## Quick Setup
 1. Import `enterprise-lead-ops-workflow.json` into n8n.
